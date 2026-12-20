@@ -14,13 +14,26 @@ Browser ──HTTPS + Basic Auth──> Nginx ──> websockify/noVNC ──> V
 - **websockify** bridges browser WebSockets to the VNC protocol and serves the noVNC web pages.
 - **Your VNC server** (WayVNC or RealVNC on Raspberry Pi OS) stays bound to `127.0.0.1`, so it is never exposed to the network directly.
 
-If no VNC server is reachable on `127.0.0.1:5900`, the installer sets up WayVNC for an available Wayland desktop, or enables Raspberry Pi VNC through `raspi-config`, and configures loopback-only access. When you switch from X11 to Wayland, re-running `install` automatically replaces a detected X11 VNC backend with WayVNC. VNC-side authentication and encryption are turned off for noVNC compatibility — remote access stays protected because the listener never leaves the machine and all network access goes through authenticated HTTPS. (Local processes on the Pi can reach the VNC port directly, as is normal for local sessions.) Pass `--no-auto-vnc` if you would rather manage the VNC backend yourself.
+If no VNC server is reachable on `127.0.0.1:5900`, the installer sets one up for you and configures it for loopback-only access, picking the server that matches your desktop (see [Supported systems](#supported-systems)). When you switch from X11 to Wayland, re-running `install` automatically replaces a detected X11 VNC backend with WayVNC. VNC-side authentication and encryption are turned off for noVNC compatibility — remote access stays protected because the listener never leaves the machine and all network access goes through authenticated HTTPS. (Local processes on the Pi can reach the VNC port directly, as is normal for local sessions.) Pass `--no-auto-vnc` if you would rather manage the VNC backend yourself.
 
 ## Requirements
 
 - A Debian-based system with `apt` and `systemd` (Raspberry Pi OS, Debian, Ubuntu).
 - Root access (`sudo`).
-- A VNC server on localhost, or a Raspberry Pi where the installer can enable one.
+- A graphical desktop to share, with a VNC server on localhost or one the installer can set up (see below).
+
+### Supported systems
+
+| System | Desktop | VNC server the installer uses |
+| --- | --- | --- |
+| Raspberry Pi OS Bookworm / Trixie (default) | Wayland (labwc or Wayfire) | WayVNC |
+| Other labwc or Sway desktops (logged in) | Wayland | WayVNC, run as the desktop user (see [Wayland desktops](#wayland-desktops)) |
+| Raspberry Pi OS Bookworm / Trixie with X11 selected, Bullseye, Buster | X11 | RealVNC |
+| Ubuntu on Xorg, DietPi, Armbian, Debian with an X11 desktop | X11 | x11vnc (installed and run as `fast-webvnc-x11vnc.service`) |
+| Raspberry Pi OS Lite or another headless image | none | Not supported: install a desktop first |
+| GNOME/KDE on Wayland (for example Ubuntu's default session) | Wayland | Not automatic: switch the login session to Xorg, or run your own VNC server and pass `--no-auto-vnc` |
+
+Both 32-bit and 64-bit Raspberry Pi OS are supported, including 32-bit userland on a 64-bit kernel.
 
 ## Quick start
 
@@ -137,7 +150,7 @@ Re-running `install` updates the managed service and site while preserving your 
 
 ## Troubleshooting
 
-**"No VNC server is reachable"** — automatic Raspberry Pi VNC setup was unavailable or failed. Enable WayVNC or RealVNC manually and make sure it listens on `127.0.0.1`.
+**"No VNC server is reachable"** — automatic VNC setup was unavailable or failed. The error names the desktop type it detected. On a headless image, install a desktop and boot into it first; otherwise enable WayVNC (Wayland) or RealVNC/x11vnc (X11) manually and make sure it listens on `127.0.0.1`.
 
 **"Cannot currently show the desktop" after switching to labwc/Wayland** —
 this can mean RealVNC's X11 server is still occupying the VNC port. With the

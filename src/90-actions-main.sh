@@ -66,6 +66,7 @@ verify_installation() {
   fi
 
   curl_https_check || failures=$((failures + 1))
+  check_http_redirect || failures=$((failures + 1))
 
   if (( failures > 0 )); then
     error "Verification failed with ${failures} issue(s)."
@@ -127,6 +128,17 @@ install_action() {
   backup_managed_paths
   INSTALL_STARTED=1
 
+  # Keep the record of Pi VNC units a previous install disabled, so a
+  # reinstall followed by uninstall still re-enables them.
+  if [[ -r "$STATE_FILE" ]]; then
+    PI_VNC_DISABLED_UNITS="$(
+      trap - ERR
+      # shellcheck source=/dev/null
+      source "$STATE_FILE" >/dev/null 2>&1 || true
+      printf '%s' "${PI_VNC_DISABLED_UNITS:-}"
+    )"
+  fi
+
   if (( AUTO_VNC_BACKEND )); then
     ensure_vnc_backend
   fi
@@ -155,6 +167,7 @@ install_action() {
     generate_self_signed_cert
   fi
 
+  decide_http_redirect
   write_nginx_site
 
   info "Starting services"
@@ -392,6 +405,26 @@ remove_service_user_if_created() {
   fi
 }
 
+# Re-enable Raspberry Pi VNC units that install disabled because they
+# competed with the backend matching the desktop (see
+# disable_competing_pi_vnc_units). They are enabled for the next boot but not
+# started now, so they cannot fight over the port with anything still running.
+reenable_disabled_pi_vnc_units() {
+  local unit
+
+  for unit in ${PI_VNC_DISABLED_UNITS:-}; do
+    case "$unit" in
+      wayvnc.service|vncserver-x11-serviced.service) ;;
+      *) continue ;;
+    esac
+    if (( DRY_RUN )); then
+      info "DRY-RUN: systemctl enable ${unit}"
+    else
+      systemctl enable "$unit" >/dev/null 2>&1 || warn "Could not re-enable ${unit}."
+    fi
+  done
+}
+
 # Remove everything the installer manages. Raspberry Pi VNC configs are
 # restored from the backup taken at install time; if the installer was the
 # one that enabled Pi VNC, it is stopped and disabled too.
@@ -424,6 +457,7 @@ uninstall_action() {
       restart_active_pi_vnc_units
     fi
   fi
+  reenable_disabled_pi_vnc_units
   remove_managed_files_for_uninstall
   remove_service_user_if_created
   restart_nginx_if_available

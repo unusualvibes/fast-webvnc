@@ -88,11 +88,13 @@ Examples:
 
 Notes:
   If no VNC backend is reachable on 127.0.0.1:5900, the installer enables and
-  hardens Raspberry Pi VNC (WayVNC or RealVNC) for loopback-only access, then
-  proxies it through authenticated HTTPS/noVNC. VNC-side network
-  authentication/encryption is disabled for noVNC compatibility because the
-  VNC listener is local-only. Uninstall restores the backed-up Raspberry Pi VNC
-  configs and disables Pi VNC if the installer enabled it.
+  hardens the VNC server that matches the desktop (WayVNC on Wayland, RealVNC
+  on X11 Raspberry Pi OS, or a managed x11vnc service on other X11 desktops)
+  for loopback-only access, then proxies it through authenticated
+  HTTPS/noVNC. VNC-side network authentication/encryption is disabled for
+  noVNC compatibility because the VNC listener is local-only. Uninstall
+  restores the backed-up Raspberry Pi VNC configs and disables Pi VNC if the
+  installer enabled it.
   Basic Auth passwords must be at least 12 characters. Prefer the interactive
   prompt or FAST_WEBVNC_PASSWORD; --password is visible via process listings
   while the installer is running.

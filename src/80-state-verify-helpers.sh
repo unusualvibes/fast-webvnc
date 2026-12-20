@@ -30,6 +30,7 @@ write_state_file() {
     state_write_line VNC_BACKEND_SERVICE_FILE "$VNC_BACKEND_SERVICE_FILE"
     state_write_line VNC_BACKEND_MANAGED "$VNC_BACKEND_MANAGED"
     state_write_line PI_VNC_AUTOMANAGED "$PI_VNC_AUTOMANAGED"
+    state_write_line PI_VNC_DISABLED_UNITS "$PI_VNC_DISABLED_UNITS"
     state_write_line PI_WAYVNC_CONFIG_FILE "$PI_WAYVNC_CONFIG_FILE"
     state_write_line PI_REALVNC_CONFIG_FILE "$PI_REALVNC_CONFIG_FILE"
     state_write_line NGINX_SITE "$NGINX_SITE"
@@ -52,6 +53,7 @@ write_state_file() {
     state_write_line NOVNC_WEB_ROOT "$NOVNC_WEB_ROOT"
     state_write_line NGINX_SERVER_NAMES "$NGINX_SERVER_NAMES"
     state_write_line ENDPOINT_URL "$ENDPOINT_URL"
+    state_write_line HTTP_REDIRECT "$HTTP_REDIRECT"
     state_write_line ACTIVE_CERT_FILE "$ACTIVE_CERT_FILE"
     state_write_line ACTIVE_KEY_FILE "$ACTIVE_KEY_FILE"
     state_write_line ACME_WEBROOT "$ACME_WEBROOT"
@@ -93,6 +95,8 @@ load_state() {
   VNC_BACKEND_SERVICE_FILE="${VNC_BACKEND_SERVICE_FILE:-/etc/systemd/system/${VNC_BACKEND_SERVICE_NAME}}"
   VNC_BACKEND_MANAGED="${VNC_BACKEND_MANAGED:-0}"
   PI_VNC_AUTOMANAGED="${PI_VNC_AUTOMANAGED:-0}"
+  PI_VNC_DISABLED_UNITS="${PI_VNC_DISABLED_UNITS:-}"
+  HTTP_REDIRECT="${HTTP_REDIRECT:-0}"
   PI_WAYVNC_CONFIG_FILE="${PI_WAYVNC_CONFIG_FILE:-/etc/wayvnc/config}"
   PI_REALVNC_CONFIG_FILE="${PI_REALVNC_CONFIG_FILE:-/root/.vnc/config.d/vncserver-x11}"
   WEBSOCKIFY_BIN="${WEBSOCKIFY_BIN:-/usr/bin/websockify}"
@@ -255,6 +259,31 @@ curl_https_check() {
   fi
 
   error "FAIL: HTTPS endpoint check for ${url} returned HTTP ${code:-none}"
+  return 1
+}
+
+# When install added the port-80 redirect, plain HTTP for our hostname must
+# answer 301 with an https:// Location.
+check_http_redirect() {
+  local headers
+  local host="$HOSTNAME_VALUE"
+
+  if [[ "${HTTP_REDIRECT:-0}" != "1" ]]; then
+    return 0
+  fi
+
+  if is_ipv4 "$host"; then
+    headers="$(curl -sS --noproxy '*' --max-time 5 -D - -o /dev/null "http://${host}/vnc.html" 2>/dev/null || true)"
+  else
+    headers="$(curl -sS --noproxy '*' --max-time 5 -D - -o /dev/null --resolve "${host}:80:127.0.0.1" "http://${host}/vnc.html" 2>/dev/null || true)"
+  fi
+
+  if grep -q '^HTTP/[0-9.]* 301' <<<"$headers" && grep -qi '^Location: https://' <<<"$headers"; then
+    info "OK: http://${host}/ redirects to HTTPS"
+    return 0
+  fi
+
+  error "FAIL: http://${host}/ does not redirect to HTTPS"
   return 1
 }
 

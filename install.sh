@@ -66,6 +66,8 @@ ACTIVE_CERT_FILE="$CERT_FILE"
 ACTIVE_KEY_FILE="$KEY_FILE"
 LE_CERT_NAME=""
 HTTP_REDIRECT_TARGET=""
+HTTP_REDIRECT=0
+HTTP_REDIRECT_MARKER="# fast-webvnc: HTTP to HTTPS redirect"
 PROVIDED_CERT_FILE="${FAST_WEBVNC_CERT_FILE:-}"
 PROVIDED_KEY_FILE="${FAST_WEBVNC_KEY_FILE:-}"
 CERT_STAGING="${FAST_WEBVNC_CERT_STAGING:-0}"
@@ -80,6 +82,7 @@ SERVICE_USER_CREATED=0
 PASSWORD_FROM_ARG=0
 VNC_BACKEND_MANAGED=0
 PI_VNC_AUTOMANAGED=0
+PI_VNC_DISABLED_UNITS=""
 
 # User-facing settings. Each one can come from (highest precedence first)
 # a command-line flag, a FAST_WEBVNC_* environment variable, or the default.
@@ -280,11 +283,13 @@ Examples:
 
 Notes:
   If no VNC backend is reachable on 127.0.0.1:5900, the installer enables and
-  hardens Raspberry Pi VNC (WayVNC or RealVNC) for loopback-only access, then
-  proxies it through authenticated HTTPS/noVNC. VNC-side network
-  authentication/encryption is disabled for noVNC compatibility because the
-  VNC listener is local-only. Uninstall restores the backed-up Raspberry Pi VNC
-  configs and disables Pi VNC if the installer enabled it.
+  hardens the VNC server that matches the desktop (WayVNC on Wayland, RealVNC
+  on X11 Raspberry Pi OS, or a managed x11vnc service on other X11 desktops)
+  for loopback-only access, then proxies it through authenticated
+  HTTPS/noVNC. VNC-side network authentication/encryption is disabled for
+  noVNC compatibility because the VNC listener is local-only. Uninstall
+  restores the backed-up Raspberry Pi VNC configs and disables Pi VNC if the
+  installer enabled it.
   Basic Auth passwords must be at least 12 characters. Prefer the interactive
   prompt or FAST_WEBVNC_PASSWORD; --password is visible via process listings
   while the installer is running.
@@ -1188,6 +1193,12 @@ build_runtime_names() {
 
   mapfile -t ips < <(detect_lan_ips)
 
+  if [[ "$HTTPS_PORT" == "443" ]]; then
+    HTTP_REDIRECT_TARGET="https://\$host\$request_uri"
+  else
+    HTTP_REDIRECT_TARGET="https://\$host:${HTTPS_PORT}\$request_uri"
+  fi
+
   if is_letsencrypt_mode; then
     LE_CERT_NAME="$HOSTNAME_VALUE"
     ACTIVE_CERT_FILE="/etc/letsencrypt/live/${LE_CERT_NAME}/fullchain.pem"
@@ -1195,11 +1206,6 @@ build_runtime_names() {
     NGINX_SERVER_NAMES="$HOSTNAME_VALUE"
     SAN_LIST="DNS:${HOSTNAME_VALUE}"
     ENDPOINT_URL="$(format_url "$HOSTNAME_VALUE" "$HTTPS_PORT")"
-    if [[ "$HTTPS_PORT" == "443" ]]; then
-      HTTP_REDIRECT_TARGET="https://\$host\$request_uri"
-    else
-      HTTP_REDIRECT_TARGET="https://\$host:${HTTPS_PORT}\$request_uri"
-    fi
     return
   fi
 
@@ -1382,9 +1388,12 @@ require_vnc_loopback_only() {
 
 vnc_remediation_text() {
   local auto_text
+  local display_server
+
+  display_server="$(detect_display_server)"
 
   if (( AUTO_VNC_BACKEND )); then
-    auto_text="The installer tried to enable and harden Raspberry Pi VNC automatically, but no loopback-only VNC backend became reachable."
+    auto_text="The installer tried to enable and harden a local VNC server automatically, but no loopback-only VNC backend became reachable."
   else
     auto_text="Automatic VNC backend setup is disabled; start or enable a VNC backend first."
   fi
@@ -1394,17 +1403,130 @@ No VNC server is reachable at ${VNC_HOST}:${VNC_PORT}.
 
 ${auto_text}
 
+Detected desktop display server: ${display_server}
+
 Common fixes:
+  No desktop: VNC shares a graphical desktop. On Raspberry Pi OS Lite or other
+          headless images, install a desktop first (for example
+          sudo apt install raspberrypi-ui-mods), set the system to boot to
+          the desktop, reboot, and re-run this installer.
   WayVNC: enable VNC in Raspberry Pi Configuration or raspi-config, then make
-          sure it listens on 127.0.0.1:${VNC_PORT}.
+          sure it listens on 127.0.0.1:${VNC_PORT}:
+          sudo systemctl status wayvnc.service
   Wayland: log into a labwc/Sway desktop before installing. Automatic setup
           runs WayVNC as the desktop user. GNOME/KDE need a separate VNC
           backend (RDP-only desktop sharing cannot be used by noVNC).
   RealVNC (X11): enable the VNC interface, or check:
           sudo systemctl status vncserver-x11-serviced.service
+  x11vnc: on non-Raspberry Pi OS X11 desktops (Ubuntu on Xorg, DietPi,
+          Armbian), the installer uses x11vnc; check:
+          sudo systemctl status ${VNC_BACKEND_SERVICE_NAME}
+  Other Wayland desktops (for example GNOME or KDE on Wayland) need their own
+          screen-sharing server, or switch the login session to Xorg/X11.
 
 After the backend is reachable, re-run this installer.
 EOF
+}
+
+# Report which kind of graphical desktop this machine runs: "wayland", "x11",
+# or "none". VNC servers are display-server specific (WayVNC needs a wlroots
+# compositor such as labwc or Wayfire, RealVNC and x11vnc need X11), so the
+# backend we start has to match. Checked in order of reliability: live
+# systemd-logind sessions, running compositor/X server processes, then the
+# configured LightDM session for desktops that are installed but not running.
+detect_display_server() {
+  local id
+  local type
+  local session=""
+  local seen_x11=0
+
+  if command -v loginctl >/dev/null 2>&1; then
+    while read -r id _; do
+      [[ -n "$id" ]] || continue
+      type="$(loginctl show-session "$id" -p Type --value 2>/dev/null || true)"
+      case "$type" in
+        wayland)
+          printf 'wayland'
+          return
+          ;;
+        x11)
+          seen_x11=1
+          ;;
+      esac
+    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+  fi
+
+  # Same signal find_wayland_session uses: a live desktop's Wayland socket.
+  if compgen -G '/run/user/[0-9]*/wayland-[0-9]*' >/dev/null; then
+    printf 'wayland'
+    return
+  fi
+
+  if command -v pgrep >/dev/null 2>&1; then
+    if pgrep -x 'labwc|wayfire|sway|weston|kwin_wayland|Hyprland|river' >/dev/null 2>&1; then
+      printf 'wayland'
+      return
+    fi
+    if (( seen_x11 )) || pgrep -x 'Xorg|X' >/dev/null 2>&1; then
+      printf 'x11'
+      return
+    fi
+  elif (( seen_x11 )); then
+    printf 'x11'
+    return
+  fi
+
+  if [[ -r /etc/lightdm/lightdm.conf ]]; then
+    session="$(awk -F= '
+      /^[[:space:]]*(autologin-session|user-session)[[:space:]]*=/ {
+        value = $2
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+        if (value != "") { print value; exit }
+      }
+    ' /etc/lightdm/lightdm.conf 2>/dev/null || true)"
+    case "$session" in
+      *wayfire*|*labwc*)
+        printf 'wayland'
+        return
+        ;;
+      ?*)
+        printf 'x11'
+        return
+        ;;
+    esac
+  fi
+
+  if systemd_unit_exists display-manager.service && compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then
+    printf 'x11'
+    return
+  fi
+
+  printf 'none'
+}
+
+# The X display number (without the colon) of the active X11 session, for
+# x11vnc. Falls back to display 0, which is what every common display
+# manager uses for the first local session.
+detect_x11_display_number() {
+  local id
+  local display=""
+
+  if command -v loginctl >/dev/null 2>&1; then
+    while read -r id _; do
+      [[ -n "$id" ]] || continue
+      if [[ "$(loginctl show-session "$id" -p Type --value 2>/dev/null || true)" == "x11" ]]; then
+        display="$(loginctl show-session "$id" -p Display --value 2>/dev/null || true)"
+        display="${display#*:}"
+        display="${display%%.*}"
+        if [[ "$display" =~ ^[0-9]+$ ]]; then
+          printf '%s' "$display"
+          return
+        fi
+      fi
+    done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+  fi
+
+  printf '0'
 }
 
 wait_for_vnc_backend() {
@@ -1472,7 +1594,6 @@ harden_config_key() {
   local path="$1"
   local key="$2"
   local value="$3"
-  local mode="0644"
   local tmp
 
   if (( DRY_RUN )); then
@@ -1481,10 +1602,8 @@ harden_config_key() {
   fi
 
   mkdir -p "$(dirname "$path")"
-  if [[ -e "$path" || -L "$path" ]]; then
-    mode="$(stat -Lc '%a' "$path" 2>/dev/null || printf '0644')"
-  else
-    : > "$path"
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    install -m 0644 /dev/null "$path"
   fi
 
   tmp="$(mktemp)"
@@ -1511,7 +1630,9 @@ harden_config_key() {
     }
   ' "$path" > "$tmp"
 
-  install -m "$mode" "$tmp" "$path"
+  # Rewrite in place so the file keeps its owner, group, and mode (and a
+  # symlink keeps pointing where it did): WayVNC may run as a non-root user.
+  cat "$tmp" > "$path"
   rm -f "$tmp"
 }
 
@@ -1525,6 +1646,12 @@ harden_wayvnc_config() {
   info "Hardening Raspberry Pi WayVNC for loopback-only noVNC proxying"
   while IFS= read -r path; do
     [[ -n "$path" ]] || continue
+    # Only the system config is created when missing. Per-user configs are
+    # hardened only if they already exist: creating them would leave
+    # root-owned files (and directories) inside people's home folders.
+    if [[ "$path" != "$PI_WAYVNC_CONFIG_FILE" && ! -e "$path" ]]; then
+      continue
+    fi
     harden_config_key "$path" address 127.0.0.1
     harden_config_key "$path" port "$VNC_PORT"
     harden_config_key "$path" enable_auth false
@@ -1625,44 +1752,84 @@ restart_active_pi_vnc_units() {
   done < <(pi_vnc_unit_names)
 }
 
+# The Raspberry Pi VNC unit that can actually serve this desktop: WayVNC for
+# Wayland (labwc/Wayfire), RealVNC for X11. Prints nothing if neither fits.
+# Raspberry Pi OS desktop images ship both packages, and both listen on the
+# same port, so starting the wrong one (or both) leaves VNC broken.
+selected_pi_vnc_unit() {
+  local unit=""
+
+  case "$(detect_display_server)" in
+    wayland)
+      unit="wayvnc.service"
+      ;;
+    x11)
+      unit="vncserver-x11-serviced.service"
+      ;;
+  esac
+
+  if [[ -n "$unit" ]] && systemd_unit_exists "$unit"; then
+    printf '%s' "$unit"
+  fi
+}
+
+# Stop and disable the Pi VNC units other than the selected one, so they do
+# not compete for the VNC port. Units we disable are recorded in the state
+# file and re-enabled on uninstall.
+disable_competing_pi_vnc_units() {
+  local selected="$1"
+  local unit
+
+  while IFS= read -r unit; do
+    [[ -z "$unit" || "$unit" == "$selected" ]] && continue
+    systemd_unit_exists "$unit" || continue
+    if ! systemctl is-enabled --quiet "$unit" 2>/dev/null && ! systemctl is-active --quiet "$unit" 2>/dev/null; then
+      continue
+    fi
+
+    warn "Stopping and disabling ${unit}: it cannot serve this desktop and competes with ${selected} for the VNC port."
+    if (( DRY_RUN )); then
+      info "DRY-RUN: systemctl disable --now ${unit}"
+      continue
+    fi
+    systemctl stop "$unit" >/dev/null 2>&1 || true
+    if systemctl disable "$unit" >/dev/null 2>&1; then
+      case " ${PI_VNC_DISABLED_UNITS:-} " in
+        *" ${unit} "*) ;;
+        *) PI_VNC_DISABLED_UNITS="${PI_VNC_DISABLED_UNITS:+${PI_VNC_DISABLED_UNITS:-} }${unit}" ;;
+      esac
+    fi
+  done < <(pi_vnc_unit_names)
+}
+
 restart_pi_vnc_units() {
   local unit
-  local started=0
-  local wayland=0
-
-  find_wayland_session && wayland=1
 
   if ! command -v systemctl >/dev/null 2>&1; then
     return 1
   fi
 
-  while IFS= read -r unit; do
-    [[ -z "$unit" ]] && continue
-    if ! systemd_unit_exists "$unit"; then
-      continue
-    fi
+  unit="$(selected_pi_vnc_unit)"
+  if [[ -z "$unit" ]]; then
+    warn "No Raspberry Pi VNC service matches the detected desktop ($(detect_display_server))."
+    return 1
+  fi
 
-    # RealVNC can answer RFB on Wayland while displaying only an error page.
-    if (( wayland )) && [[ "$unit" != wayvnc.service ]]; then
-      continue
-    fi
+  disable_competing_pi_vnc_units "$unit"
 
-    info "Starting hardened Raspberry Pi VNC service ${unit}"
-    if (( DRY_RUN )); then
-      info "DRY-RUN: systemctl enable ${unit}"
-      info "DRY-RUN: systemctl restart ${unit}"
-      started=1
-      continue
-    fi
+  info "Starting hardened Raspberry Pi VNC service ${unit}"
+  if (( DRY_RUN )); then
+    info "DRY-RUN: systemctl enable ${unit}"
+    info "DRY-RUN: systemctl restart ${unit}"
+    return 0
+  fi
 
-    if systemctl enable "$unit" >/dev/null 2>&1 && systemctl restart "$unit"; then
-      started=1
-    else
-      warn "Could not start ${unit}."
-    fi
-  done < <(pi_vnc_unit_names)
+  if systemctl enable "$unit" >/dev/null 2>&1 && systemctl restart "$unit"; then
+    return 0
+  fi
 
-  (( started ))
+  warn "Could not start ${unit}."
+  return 1
 }
 
 start_hardened_raspberry_pi_vnc() {
@@ -1684,6 +1851,13 @@ start_hardened_raspberry_pi_vnc() {
 
 try_enable_raspberry_pi_vnc() {
   if ! command -v raspi-config >/dev/null 2>&1; then
+    return 1
+  fi
+
+  # Without a desktop, raspi-config would install RealVNC that has nothing
+  # to share (Raspberry Pi OS Lite), so leave the system untouched.
+  if [[ "$(detect_display_server)" == "none" ]]; then
+    warn "No graphical desktop was detected; skipping Raspberry Pi VNC setup."
     return 1
   fi
 
@@ -1722,17 +1896,102 @@ try_start_vnc_unit() {
 
 try_start_raspberry_pi_vnc_services() {
   local unit
-  local -a units=(
-    wayvnc.service
-    vncserver-x11-serviced.service
-  )
 
-  for unit in "${units[@]}"; do
-    if try_start_vnc_unit "$unit"; then
-      return 0
+  unit="$(selected_pi_vnc_unit)"
+  if [[ -z "$unit" ]]; then
+    return 1
+  fi
+
+  try_start_vnc_unit "$unit"
+}
+
+# Generic X11 fallback for systems without a Raspberry Pi VNC server (Ubuntu
+# on Xorg, DietPi, Armbian, Debian): run x11vnc as a managed systemd service
+# bound to loopback. "-auth guess" finds the display manager's or user's X
+# authority file, and -loop/WAIT: let it survive logins, logouts, and an X
+# server that starts after this unit.
+write_x11vnc_service_file() {
+  local x11vnc_bin="$1"
+  local display_number="$2"
+  local tmp
+
+  if (( DRY_RUN )); then
+    info "DRY-RUN: write ${VNC_BACKEND_SERVICE_FILE}"
+    return
+  fi
+
+  tmp="$(mktemp)"
+  cat > "$tmp" <<EOF
+# Managed by fast-webvnc. Local changes may be overwritten by install.sh.
+[Unit]
+Description=Fast WebVNC x11vnc backend (loopback only)
+After=display-manager.service
+
+[Service]
+Type=simple
+ExecStart=${x11vnc_bin} -display WAIT:${display_number} -auth guess -forever -loop -shared -localhost -nopw -noxdamage -quiet -rfbport ${VNC_PORT}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target
+EOF
+
+  install -m 0644 "$tmp" "$VNC_BACKEND_SERVICE_FILE"
+  rm -f "$tmp"
+}
+
+try_start_x11vnc_backend() {
+  local x11vnc_bin=""
+  local display_number
+
+  if [[ "$(detect_display_server)" != "x11" ]]; then
+    return 1
+  fi
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 1
+  fi
+
+  if [[ -e "$VNC_BACKEND_SERVICE_FILE" ]] && ! managed_file_has_marker "$VNC_BACKEND_SERVICE_FILE"; then
+    warn "Refusing to overwrite unmanaged ${VNC_BACKEND_SERVICE_FILE}."
+    return 1
+  fi
+
+  display_number="$(detect_x11_display_number)"
+  info "Setting up x11vnc as a loopback-only VNC backend for X display :${display_number}"
+
+  if (( DRY_RUN )); then
+    info "DRY-RUN: install x11vnc and start ${VNC_BACKEND_SERVICE_NAME}"
+    return 0
+  fi
+
+  if ! command -v x11vnc >/dev/null 2>&1; then
+    if ! run_apt install -y x11vnc; then
+      warn "Could not install the x11vnc package."
+      return 1
     fi
-  done
+  fi
 
+  x11vnc_bin="$(command -v x11vnc 2>/dev/null || true)"
+  if [[ -z "$x11vnc_bin" ]]; then
+    warn "x11vnc is not available after installing it."
+    return 1
+  fi
+
+  write_x11vnc_service_file "$x11vnc_bin" "$display_number"
+  VNC_BACKEND_MANAGED=1
+
+  if systemctl daemon-reload &&
+    systemctl enable "$VNC_BACKEND_SERVICE_NAME" >/dev/null 2>&1 &&
+    systemctl restart "$VNC_BACKEND_SERVICE_NAME" &&
+    wait_for_vnc_backend 20 1 && vnc_listeners_loopback_only; then
+    return 0
+  fi
+
+  systemctl stop "$VNC_BACKEND_SERVICE_NAME" >/dev/null 2>&1 || true
+  systemctl disable "$VNC_BACKEND_SERVICE_NAME" >/dev/null 2>&1 || true
+  warn "x11vnc could not share the X11 desktop. Check journalctl -u ${VNC_BACKEND_SERVICE_NAME}."
   return 1
 }
 
@@ -1942,7 +2201,7 @@ ensure_vnc_backend() {
     die "$EXIT_PRECHECK" "WayVNC could not start for the Wayland desktop. Check journalctl -u wayvnc.service -u ${VNC_BACKEND_SERVICE_NAME}. RealVNC cannot share this desktop."
   fi
 
-  if try_start_wayland_backend || try_enable_raspberry_pi_vnc || try_start_raspberry_pi_vnc_services; then
+  if try_start_wayland_backend || try_enable_raspberry_pi_vnc || try_start_raspberry_pi_vnc_services || try_start_x11vnc_backend; then
     require_vnc_loopback_only
     info "VNC backend is reachable at ${VNC_HOST}:${VNC_PORT}"
     mark_managed_vnc_backend_if_present
@@ -2106,7 +2365,7 @@ detect_vnc_provider() {
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
-    for unit in wayvnc.service vncserver-x11-serviced.service; do
+    for unit in wayvnc.service vncserver-x11-serviced.service "$VNC_BACKEND_SERVICE_NAME"; do
       if systemctl is-active --quiet "$unit" 2>/dev/null; then
         providers+=("$unit")
       fi
@@ -2114,19 +2373,22 @@ detect_vnc_provider() {
   fi
 
   if command -v pgrep >/dev/null 2>&1; then
-    process_list="$(pgrep -af 'wayvnc|vncserver-x11|realvnc' 2>/dev/null | grep -Ev 'pgrep -af|install\.sh|fast-webvnc' || true)"
+    process_list="$(pgrep -af 'wayvnc|vncserver-x11|realvnc|x11vnc' 2>/dev/null | grep -Ev 'pgrep -af|install\.sh|fast-webvnc' || true)"
     if grep -qi 'wayvnc' <<<"$process_list"; then
       providers+=("WayVNC process")
     fi
     if grep -qi 'vncserver-x11\|realvnc' <<<"$process_list"; then
       providers+=("RealVNC process")
     fi
+    if grep -qi 'x11vnc' <<<"$process_list"; then
+      providers+=("x11vnc process")
+    fi
   fi
 
   if ((${#providers[@]})); then
     info "Detected likely VNC provider: ${providers[*]}"
   else
-    warn "VNC is reachable, but Raspberry Pi VNC provider detection did not identify WayVNC or RealVNC. Continuing."
+    warn "VNC is reachable, but Raspberry Pi VNC provider detection did not identify WayVNC, RealVNC, or x11vnc. Continuing."
   fi
 }
 
@@ -2426,6 +2688,45 @@ guard_existing_managed_paths() {
 # manages: the systemd unit, Nginx sites, TLS certificates, Certbot hooks,
 # and the Basic Auth htpasswd file.
 
+# systemd's SystemCallArchitectures=native means the kernel's architecture.
+# 32-bit Raspberry Pi OS (armhf) boots a 64-bit kernel by default on Pi 4 and
+# Pi 5, so "native" alone would kill the 32-bit websockify with SIGSYS. Allow
+# the userland architecture as well when it differs.
+systemd_syscall_architectures() {
+  local userland=""
+
+  if command -v dpkg >/dev/null 2>&1; then
+    userland="$(dpkg --print-architecture 2>/dev/null || true)"
+  fi
+
+  case "$userland" in
+    armhf|armel)
+      printf 'native arm'
+      ;;
+    i386)
+      printf 'native x86'
+      ;;
+    *)
+      printf 'native'
+      ;;
+  esac
+}
+
+# nginx 1.25.1 replaced "listen ... http2" with a separate "http2 on;"
+# directive and warns about the old form (Debian 13 / Raspberry Pi OS Trixie
+# ship 1.26). Older releases (Debian 11/12) only understand the old form.
+nginx_supports_http2_directive() {
+  local version=""
+
+  if ! command -v nginx >/dev/null 2>&1; then
+    return 1
+  fi
+
+  version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')"
+  [[ -n "$version" ]] || return 1
+  printf '%s\n%s\n' "1.25.1" "$version" | sort -V -C
+}
+
 # Write the websockify systemd unit. The long [Service] block is systemd
 # sandboxing: the proxy runs as an unprivileged user with no capabilities
 # and a read-only view of the system.
@@ -2469,7 +2770,7 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
-SystemCallArchitectures=native
+SystemCallArchitectures=$(systemd_syscall_architectures)
 SystemCallFilter=@system-service
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -2536,6 +2837,57 @@ EOF
   ln -sfn "$NGINX_SITE" "$NGINX_SITE_LINK"
 }
 
+# True when plain HTTP on port 80 shows Nginx's stock "Welcome to nginx!"
+# page (the Debian/Raspberry Pi OS default site), i.e. nothing real is served
+# there. Then visitors who type http:// should be sent to HTTPS instead.
+# A previous install that already added the redirect keeps it, even if the
+# welcome page can no longer be seen because our redirect now answers.
+nginx_serves_welcome_page() {
+  local body=""
+
+  if managed_file_has_marker "$NGINX_SITE" && grep -qF "$HTTP_REDIRECT_MARKER" "$NGINX_SITE" 2>/dev/null; then
+    return 0
+  fi
+
+  if command -v curl >/dev/null 2>&1; then
+    body="$(curl -sS --noproxy '*' --max-time 5 http://127.0.0.1:80/ 2>/dev/null || true)"
+    if grep -qi 'Welcome to nginx' <<<"$body"; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+# Decide whether the HTTPS site also gets a port-80 redirect block. Let's
+# Encrypt HTTP-01 mode always has one (it also serves ACME challenges).
+decide_http_redirect() {
+  HTTP_REDIRECT=0
+
+  if [[ "$CERT_MODE" == "letsencrypt" || "$HTTPS_PORT" == "80" ]]; then
+    return
+  fi
+
+  if (( DRY_RUN )); then
+    info "DRY-RUN: add an HTTP to HTTPS redirect if port 80 serves the Nginx welcome page"
+    return
+  fi
+
+  if nginx_serves_welcome_page; then
+    HTTP_REDIRECT=1
+    info "Port 80 serves the Nginx welcome page; http:// requests for ${NGINX_SERVER_NAMES} will redirect to HTTPS."
+  fi
+}
+
+# Listen on IPv6 port 80 only when the default site does, so the redirect
+# block matches the same requests and still works on IPv6-disabled hosts.
+http_redirect_listen_lines() {
+  printf '    listen 80;\n'
+  if grep -Eqs '^[[:space:]]*listen[[:space:]]+\[::\]:80([[:space:];]|$)' /etc/nginx/sites-enabled/*; then
+    printf '    listen [::]:80;\n'
+  fi
+}
+
 # Write the main HTTPS site: TLS hardening, security headers, Basic Auth
 # with rate limiting, and proxying to the local noVNC/websockify listener.
 # OCSP stapling and HSTS are only enabled for trusted (non-self-signed)
@@ -2544,6 +2896,12 @@ write_nginx_site() {
   local tmp
   local trusted_tls_extra=""
   local hsts_header=""
+  local listen_lines="    listen ${HTTPS_PORT} ssl http2;"
+
+  if nginx_supports_http2_directive; then
+    listen_lines="    listen ${HTTPS_PORT} ssl;
+    http2 on;"
+  fi
 
   if (( DRY_RUN )); then
     info "DRY-RUN: write ${NGINX_SITE} and enable ${NGINX_SITE_LINK}"
@@ -2572,6 +2930,21 @@ limit_req_zone \$binary_remote_addr zone=fast_webvnc_auth:10m rate=30r/m;
 
 EOF
 
+    if [[ "$CERT_MODE" != "letsencrypt" && "$HTTP_REDIRECT" == "1" ]]; then
+      cat <<EOF
+${HTTP_REDIRECT_MARKER}
+server {
+$(http_redirect_listen_lines)
+    server_name ${NGINX_SERVER_NAMES};
+
+    location / {
+        return 301 ${HTTP_REDIRECT_TARGET};
+    }
+}
+
+EOF
+    fi
+
     if [[ "$CERT_MODE" == "letsencrypt" ]]; then
       cat <<EOF
 server {
@@ -2594,7 +2967,7 @@ EOF
 
     cat <<EOF
 server {
-    listen ${HTTPS_PORT} ssl http2;
+${listen_lines}
     server_name ${NGINX_SERVER_NAMES};
 
     ssl_certificate ${ACTIVE_CERT_FILE};
@@ -2968,6 +3341,7 @@ write_state_file() {
     state_write_line VNC_BACKEND_SERVICE_FILE "$VNC_BACKEND_SERVICE_FILE"
     state_write_line VNC_BACKEND_MANAGED "$VNC_BACKEND_MANAGED"
     state_write_line PI_VNC_AUTOMANAGED "$PI_VNC_AUTOMANAGED"
+    state_write_line PI_VNC_DISABLED_UNITS "$PI_VNC_DISABLED_UNITS"
     state_write_line PI_WAYVNC_CONFIG_FILE "$PI_WAYVNC_CONFIG_FILE"
     state_write_line PI_REALVNC_CONFIG_FILE "$PI_REALVNC_CONFIG_FILE"
     state_write_line NGINX_SITE "$NGINX_SITE"
@@ -2990,6 +3364,7 @@ write_state_file() {
     state_write_line NOVNC_WEB_ROOT "$NOVNC_WEB_ROOT"
     state_write_line NGINX_SERVER_NAMES "$NGINX_SERVER_NAMES"
     state_write_line ENDPOINT_URL "$ENDPOINT_URL"
+    state_write_line HTTP_REDIRECT "$HTTP_REDIRECT"
     state_write_line ACTIVE_CERT_FILE "$ACTIVE_CERT_FILE"
     state_write_line ACTIVE_KEY_FILE "$ACTIVE_KEY_FILE"
     state_write_line ACME_WEBROOT "$ACME_WEBROOT"
@@ -3031,6 +3406,8 @@ load_state() {
   VNC_BACKEND_SERVICE_FILE="${VNC_BACKEND_SERVICE_FILE:-/etc/systemd/system/${VNC_BACKEND_SERVICE_NAME}}"
   VNC_BACKEND_MANAGED="${VNC_BACKEND_MANAGED:-0}"
   PI_VNC_AUTOMANAGED="${PI_VNC_AUTOMANAGED:-0}"
+  PI_VNC_DISABLED_UNITS="${PI_VNC_DISABLED_UNITS:-}"
+  HTTP_REDIRECT="${HTTP_REDIRECT:-0}"
   PI_WAYVNC_CONFIG_FILE="${PI_WAYVNC_CONFIG_FILE:-/etc/wayvnc/config}"
   PI_REALVNC_CONFIG_FILE="${PI_REALVNC_CONFIG_FILE:-/root/.vnc/config.d/vncserver-x11}"
   WEBSOCKIFY_BIN="${WEBSOCKIFY_BIN:-/usr/bin/websockify}"
@@ -3196,6 +3573,31 @@ curl_https_check() {
   return 1
 }
 
+# When install added the port-80 redirect, plain HTTP for our hostname must
+# answer 301 with an https:// Location.
+check_http_redirect() {
+  local headers
+  local host="$HOSTNAME_VALUE"
+
+  if [[ "${HTTP_REDIRECT:-0}" != "1" ]]; then
+    return 0
+  fi
+
+  if is_ipv4 "$host"; then
+    headers="$(curl -sS --noproxy '*' --max-time 5 -D - -o /dev/null "http://${host}/vnc.html" 2>/dev/null || true)"
+  else
+    headers="$(curl -sS --noproxy '*' --max-time 5 -D - -o /dev/null --resolve "${host}:80:127.0.0.1" "http://${host}/vnc.html" 2>/dev/null || true)"
+  fi
+
+  if grep -q '^HTTP/[0-9.]* 301' <<<"$headers" && grep -qi '^Location: https://' <<<"$headers"; then
+    info "OK: http://${host}/ redirects to HTTPS"
+    return 0
+  fi
+
+  error "FAIL: http://${host}/ does not redirect to HTTPS"
+  return 1
+}
+
 check_novnc_asset() {
   local code
 
@@ -3308,6 +3710,7 @@ verify_installation() {
   fi
 
   curl_https_check || failures=$((failures + 1))
+  check_http_redirect || failures=$((failures + 1))
 
   if (( failures > 0 )); then
     error "Verification failed with ${failures} issue(s)."
@@ -3369,6 +3772,17 @@ install_action() {
   backup_managed_paths
   INSTALL_STARTED=1
 
+  # Keep the record of Pi VNC units a previous install disabled, so a
+  # reinstall followed by uninstall still re-enables them.
+  if [[ -r "$STATE_FILE" ]]; then
+    PI_VNC_DISABLED_UNITS="$(
+      trap - ERR
+      # shellcheck source=/dev/null
+      source "$STATE_FILE" >/dev/null 2>&1 || true
+      printf '%s' "${PI_VNC_DISABLED_UNITS:-}"
+    )"
+  fi
+
   if (( AUTO_VNC_BACKEND )); then
     ensure_vnc_backend
   fi
@@ -3397,6 +3811,7 @@ install_action() {
     generate_self_signed_cert
   fi
 
+  decide_http_redirect
   write_nginx_site
 
   info "Starting services"
@@ -3634,6 +4049,26 @@ remove_service_user_if_created() {
   fi
 }
 
+# Re-enable Raspberry Pi VNC units that install disabled because they
+# competed with the backend matching the desktop (see
+# disable_competing_pi_vnc_units). They are enabled for the next boot but not
+# started now, so they cannot fight over the port with anything still running.
+reenable_disabled_pi_vnc_units() {
+  local unit
+
+  for unit in ${PI_VNC_DISABLED_UNITS:-}; do
+    case "$unit" in
+      wayvnc.service|vncserver-x11-serviced.service) ;;
+      *) continue ;;
+    esac
+    if (( DRY_RUN )); then
+      info "DRY-RUN: systemctl enable ${unit}"
+    else
+      systemctl enable "$unit" >/dev/null 2>&1 || warn "Could not re-enable ${unit}."
+    fi
+  done
+}
+
 # Remove everything the installer manages. Raspberry Pi VNC configs are
 # restored from the backup taken at install time; if the installer was the
 # one that enabled Pi VNC, it is stopped and disabled too.
@@ -3666,6 +4101,7 @@ uninstall_action() {
       restart_active_pi_vnc_units
     fi
   fi
+  reenable_disabled_pi_vnc_units
   remove_managed_files_for_uninstall
   remove_service_user_if_created
   restart_nginx_if_available

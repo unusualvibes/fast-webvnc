@@ -152,6 +152,12 @@ build_runtime_names() {
 
   mapfile -t ips < <(detect_lan_ips)
 
+  if [[ "$HTTPS_PORT" == "443" ]]; then
+    HTTP_REDIRECT_TARGET="https://\$host\$request_uri"
+  else
+    HTTP_REDIRECT_TARGET="https://\$host:${HTTPS_PORT}\$request_uri"
+  fi
+
   if is_letsencrypt_mode; then
     LE_CERT_NAME="$HOSTNAME_VALUE"
     ACTIVE_CERT_FILE="/etc/letsencrypt/live/${LE_CERT_NAME}/fullchain.pem"
@@ -159,11 +165,6 @@ build_runtime_names() {
     NGINX_SERVER_NAMES="$HOSTNAME_VALUE"
     SAN_LIST="DNS:${HOSTNAME_VALUE}"
     ENDPOINT_URL="$(format_url "$HOSTNAME_VALUE" "$HTTPS_PORT")"
-    if [[ "$HTTPS_PORT" == "443" ]]; then
-      HTTP_REDIRECT_TARGET="https://\$host\$request_uri"
-    else
-      HTTP_REDIRECT_TARGET="https://\$host:${HTTPS_PORT}\$request_uri"
-    fi
     return
   fi
 

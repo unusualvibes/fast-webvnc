@@ -2,6 +2,45 @@
 # manages: the systemd unit, Nginx sites, TLS certificates, Certbot hooks,
 # and the Basic Auth htpasswd file.
 
+# systemd's SystemCallArchitectures=native means the kernel's architecture.
+# 32-bit Raspberry Pi OS (armhf) boots a 64-bit kernel by default on Pi 4 and
+# Pi 5, so "native" alone would kill the 32-bit websockify with SIGSYS. Allow
+# the userland architecture as well when it differs.
+systemd_syscall_architectures() {
+  local userland=""
+
+  if command -v dpkg >/dev/null 2>&1; then
+    userland="$(dpkg --print-architecture 2>/dev/null || true)"
+  fi
+
+  case "$userland" in
+    armhf|armel)
+      printf 'native arm'
+      ;;
+    i386)
+      printf 'native x86'
+      ;;
+    *)
+      printf 'native'
+      ;;
+  esac
+}
+
+# nginx 1.25.1 replaced "listen ... http2" with a separate "http2 on;"
+# directive and warns about the old form (Debian 13 / Raspberry Pi OS Trixie
+# ship 1.26). Older releases (Debian 11/12) only understand the old form.
+nginx_supports_http2_directive() {
+  local version=""
+
+  if ! command -v nginx >/dev/null 2>&1; then
+    return 1
+  fi
+
+  version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9][0-9.]*\).*|\1|p')"
+  [[ -n "$version" ]] || return 1
+  printf '%s\n%s\n' "1.25.1" "$version" | sort -V -C
+}
+
 # Write the websockify systemd unit. The long [Service] block is systemd
 # sandboxing: the proxy runs as an unprivileged user with no capabilities
 # and a read-only view of the system.
@@ -45,7 +84,7 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
-SystemCallArchitectures=native
+SystemCallArchitectures=$(systemd_syscall_architectures)
 SystemCallFilter=@system-service
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -112,6 +151,57 @@ EOF
   ln -sfn "$NGINX_SITE" "$NGINX_SITE_LINK"
 }
 
+# True when plain HTTP on port 80 shows Nginx's stock "Welcome to nginx!"
+# page (the Debian/Raspberry Pi OS default site), i.e. nothing real is served
+# there. Then visitors who type http:// should be sent to HTTPS instead.
+# A previous install that already added the redirect keeps it, even if the
+# welcome page can no longer be seen because our redirect now answers.
+nginx_serves_welcome_page() {
+  local body=""
+
+  if managed_file_has_marker "$NGINX_SITE" && grep -qF "$HTTP_REDIRECT_MARKER" "$NGINX_SITE" 2>/dev/null; then
+    return 0
+  fi
+
+  if command -v curl >/dev/null 2>&1; then
+    body="$(curl -sS --noproxy '*' --max-time 5 http://127.0.0.1:80/ 2>/dev/null || true)"
+    if grep -qi 'Welcome to nginx' <<<"$body"; then
+      return 0
+    fi
+  fi
+
+  return 1
+}
+
+# Decide whether the HTTPS site also gets a port-80 redirect block. Let's
+# Encrypt HTTP-01 mode always has one (it also serves ACME challenges).
+decide_http_redirect() {
+  HTTP_REDIRECT=0
+
+  if [[ "$CERT_MODE" == "letsencrypt" || "$HTTPS_PORT" == "80" ]]; then
+    return
+  fi
+
+  if (( DRY_RUN )); then
+    info "DRY-RUN: add an HTTP to HTTPS redirect if port 80 serves the Nginx welcome page"
+    return
+  fi
+
+  if nginx_serves_welcome_page; then
+    HTTP_REDIRECT=1
+    info "Port 80 serves the Nginx welcome page; http:// requests for ${NGINX_SERVER_NAMES} will redirect to HTTPS."
+  fi
+}
+
+# Listen on IPv6 port 80 only when the default site does, so the redirect
+# block matches the same requests and still works on IPv6-disabled hosts.
+http_redirect_listen_lines() {
+  printf '    listen 80;\n'
+  if grep -Eqs '^[[:space:]]*listen[[:space:]]+\[::\]:80([[:space:];]|$)' /etc/nginx/sites-enabled/*; then
+    printf '    listen [::]:80;\n'
+  fi
+}
+
 # Write the main HTTPS site: TLS hardening, security headers, Basic Auth
 # with rate limiting, and proxying to the local noVNC/websockify listener.
 # OCSP stapling and HSTS are only enabled for trusted (non-self-signed)
@@ -120,6 +210,12 @@ write_nginx_site() {
   local tmp
   local trusted_tls_extra=""
   local hsts_header=""
+  local listen_lines="    listen ${HTTPS_PORT} ssl http2;"
+
+  if nginx_supports_http2_directive; then
+    listen_lines="    listen ${HTTPS_PORT} ssl;
+    http2 on;"
+  fi
 
   if (( DRY_RUN )); then
     info "DRY-RUN: write ${NGINX_SITE} and enable ${NGINX_SITE_LINK}"
@@ -148,6 +244,21 @@ limit_req_zone \$binary_remote_addr zone=fast_webvnc_auth:10m rate=30r/m;
 
 EOF
 
+    if [[ "$CERT_MODE" != "letsencrypt" && "$HTTP_REDIRECT" == "1" ]]; then
+      cat <<EOF
+${HTTP_REDIRECT_MARKER}
+server {
+$(http_redirect_listen_lines)
+    server_name ${NGINX_SERVER_NAMES};
+
+    location / {
+        return 301 ${HTTP_REDIRECT_TARGET};
+    }
+}
+
+EOF
+    fi
+
     if [[ "$CERT_MODE" == "letsencrypt" ]]; then
       cat <<EOF
 server {
@@ -170,7 +281,7 @@ EOF
 
     cat <<EOF
 server {
-    listen ${HTTPS_PORT} ssl http2;
+${listen_lines}
     server_name ${NGINX_SERVER_NAMES};
 
     ssl_certificate ${ACTIVE_CERT_FILE};

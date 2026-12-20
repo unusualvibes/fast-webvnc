@@ -118,11 +118,31 @@ if try_start_wayland_backend; then exit 1; fi
   # A missing systemd unit must not be mistaken for an installed service.
   if systemd_unit_exists missing.service; then exit 1; fi
 
-  # On Wayland, the Pi startup path must never enable or start RealVNC.
+  # On Wayland, the Pi startup path must never enable or start RealVNC; an
+  # enabled RealVNC competing for the port is disabled and recorded so that
+  # uninstall can re-enable it.
   systemd_unit_exists() { return 0; }
+  detect_display_server() { printf 'wayland'; }
+  PI_VNC_DISABLED_UNITS=""
   : > "${TEST_DIR}/migration-calls"
   restart_pi_vnc_units
   grep -q '^restart wayvnc.service$' "${TEST_DIR}/migration-calls"
-  if grep -q 'vncserver-x11' "${TEST_DIR}/migration-calls"; then exit 1; fi
+  if grep -Eq '^(enable|start|restart) vncserver-x11' "${TEST_DIR}/migration-calls"; then exit 1; fi
+  grep -q '^disable vncserver-x11-serviced.service$' "${TEST_DIR}/migration-calls"
+  test "$PI_VNC_DISABLED_UNITS" = "vncserver-x11-serviced.service"
+
+  # On X11, the Pi startup path must start RealVNC and never start WayVNC.
+  detect_display_server() { printf 'x11'; }
+  PI_VNC_DISABLED_UNITS=""
+  : > "${TEST_DIR}/migration-calls"
+  restart_pi_vnc_units
+  grep -q '^restart vncserver-x11-serviced.service$' "${TEST_DIR}/migration-calls"
+  if grep -Eq '^(enable|start|restart) wayvnc' "${TEST_DIR}/migration-calls"; then exit 1; fi
+
+  # Without a desktop, no Pi VNC service is started.
+  detect_display_server() { printf 'none'; }
+  : > "${TEST_DIR}/migration-calls"
+  if restart_pi_vnc_units 2>/dev/null; then exit 1; fi
+  if grep -Eq '^(enable|start|restart) ' "${TEST_DIR}/migration-calls"; then exit 1; fi
 )
 printf 'Wayland backend tests passed\n'
