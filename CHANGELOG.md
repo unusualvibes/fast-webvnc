@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 - 2026-12-20
 
 - When port 80 serves the stock "Welcome to nginx!" page, the generated site
   now also redirects `http://` requests for its hostnames and LAN addresses to
